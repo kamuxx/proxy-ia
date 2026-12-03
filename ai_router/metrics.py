@@ -3,7 +3,7 @@
 from dataclasses import asdict, dataclass, fields, replace
 from typing import Any
 
-from .types import UsageMetrics
+from .types import Outcome, UsageMetrics
 
 
 @dataclass
@@ -11,8 +11,14 @@ class ProviderMetrics:
     attempts: int = 0
     successes: int = 0
     failures: int = 0
+    # A client that hangs up is neither a success nor a provider failure, so it
+    # gets its own counter. Folding it into `failures` made the health panel lie.
+    cancelled: int = 0
     streams: int = 0
     stream_errors: int = 0
+    # Times this provider's breaker opened. One trip can skip many requests,
+    # so trips and skips are different questions and need different counters.
+    breaker_trips: int = 0
     tokens: UsageMetrics | None = None
 
     def __post_init__(self) -> None:
@@ -30,6 +36,7 @@ class MetricsStore:
     def __init__(self, providers: list[str] | tuple[str, ...]):
         self._providers = {name: ProviderMetrics() for name in providers}
         self._failovers = 0
+        self._breaker_skips = 0
 
     def start(self, provider: str, stream: bool) -> None:
         metrics = self._providers[provider]
@@ -37,10 +44,18 @@ class MetricsStore:
         if stream:
             metrics.streams += 1
 
-    def finish(self, provider: str, success: bool, stream: bool) -> None:
+    def finish(self, provider: str, outcome: Outcome, stream: bool) -> None:
+        """Register how one upstream attempt ended.
+
+        Three outcomes, not two: "success" adds to successes, "failure" is a
+        real provider error (and a stream error when streaming), and
+        "cancelled" is the client leaving, which must not punish the provider.
+        """
         metrics = self._providers[provider]
-        if success:
+        if outcome == "success":
             metrics.successes += 1
+        elif outcome == "cancelled":
+            metrics.cancelled += 1
         else:
             metrics.failures += 1
             if stream:
@@ -63,10 +78,21 @@ class MetricsStore:
     def failover(self) -> None:
         self._failovers += 1
 
+    def breaker_trip(self, provider: str) -> None:
+        """The breaker for ``provider`` just opened."""
+        metrics = self._providers.get(provider)
+        if metrics is not None:
+            metrics.breaker_trips += 1
+
+    def breaker_skip(self) -> None:
+        """One configured provider was left out of a request because it is open."""
+        self._breaker_skips += 1
+
     def snapshot(self) -> dict[str, Any]:
         """Return a fresh dictionary so callers cannot mutate the live totals."""
         return {
             "failovers": self._failovers,
+            "breaker_skips": self._breaker_skips,
             "providers": {
                 name: asdict(metrics) for name, metrics in self._providers.items()
             },

@@ -162,7 +162,7 @@ class StreamObservationTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         adapter = DeepSeekAdapter(provider_config("deepseek"))
-        completed: list[bool] = []
+        completed: list[str] = []
         response = await send_upstream(
             adapter,
             {"model": "deepseek-model", "stream": True, "messages": []},
@@ -175,7 +175,9 @@ class StreamObservationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn(b"parcial", received)
         self.assertTrue(stream.closed)
-        self.assertEqual(completed, [False])
+        # Type migration only (bool -> Outcome). The scenario is unchanged: this
+        # is a genuine upstream failure, so the outcome is "failure".
+        self.assertEqual(completed, ["failure"])
 
 
 class RequestLoggingTests(unittest.IsolatedAsyncioTestCase):

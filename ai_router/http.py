@@ -13,7 +13,7 @@ import httpx
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .providers.base import ProviderAdapter
-from .types import UsageMetrics
+from .types import Outcome, UsageMetrics
 
 logger = logging.getLogger("local-ai-assistant")
 
@@ -117,7 +117,7 @@ async def send_upstream(
     client: httpx.AsyncClient | None = None,
     rate_limiter: RateLimiter | None = None,
     attempt_budget: int | None = None,
-    on_complete: Callable[[bool], None] | None = None,
+    on_complete: Callable[[Outcome], None] | None = None,
     on_usage: Callable[[UsageMetrics], None] | None = None,
 ) -> StreamingResponse | JSONResponse:
     owns_client = client is None
@@ -143,7 +143,7 @@ async def send_upstream(
 
     def failure(*args: Any, **kwargs: Any) -> JSONResponse:
         if on_complete is not None:
-            on_complete(False)
+            on_complete("failure")
         return error_response(*args, **kwargs)
 
     if rate_limiter is None:
@@ -227,7 +227,7 @@ async def send_upstream(
                     if usage is not None and on_usage is not None:
                         on_usage(usage)
                     if on_complete is not None:
-                        on_complete(True)
+                        on_complete("success")
                     return JSONResponse(content=completion)
                 return _make_streaming_response(
                     response, adapter, on_complete=on_complete, on_usage=on_usage
@@ -253,7 +253,7 @@ async def send_upstream(
 def _make_streaming_response(
     response: httpx.Response,
     adapter: ProviderAdapter,
-    on_complete: Callable[[bool], None] | None = None,
+    on_complete: Callable[[Outcome], None] | None = None,
     on_usage: Callable[[UsageMetrics], None] | None = None,
 ) -> StreamingResponse:
     def extract_usage(payload: dict[str, Any]) -> UsageMetrics | None:
@@ -265,7 +265,9 @@ def _make_streaming_response(
     capture = adapter.create_stream_capture(on_usage=extract_usage)
 
     async def event_stream() -> AsyncIterator[bytes]:
-        succeeded = False
+        # Pessimistic default: any exit that is not the normal end of the
+        # generator is a failure unless proven otherwise below.
+        outcome: Outcome = "failure"
         try:
             # Buffered responses (common in test transports) already contain
             # their bytes; live upstream responses are consumed incrementally.
@@ -277,7 +279,18 @@ def _make_streaming_response(
                 async for chunk in response.aiter_raw():
                     capture.feed(chunk)
                     yield chunk
-            succeeded = True
+            outcome = "success"
+        except (asyncio.CancelledError, GeneratorExit):
+            # The consumer went away (client closed the connection, the ASGI
+            # server cancelled us, or Starlette closed the iterator). This says
+            # nothing about the provider, so it must NOT be recorded as failure:
+            # the circuit breaker would otherwise open because of users simply
+            # closing a tab.
+            #
+            # These two classes are caught explicitly because they derive from
+            # BaseException: `except Exception` below does not see them.
+            outcome = "cancelled"
+            raise
         except Exception as exc:
             logger.error("Streaming error from %s: %s", adapter.config.name.upper(), exc)
             error_event = {
@@ -289,10 +302,15 @@ def _make_streaming_response(
             }
             yield f"data: {json.dumps(error_event)}\n\ndata: [DONE]\n\n".encode()
         finally:
-            await response.aclose()
-            capture.save()
+            # Report before the awaits: if we were cancelled, awaiting cleanup
+            # can raise CancelledError again and would skip the callback,
+            # losing the "cancelled" signal we just computed.
             if on_complete is not None:
-                on_complete(succeeded)
+                on_complete(outcome)
+            try:
+                await response.aclose()
+            finally:
+                capture.save()
 
     return StreamingResponse(
         event_stream(),

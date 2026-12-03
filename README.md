@@ -62,6 +62,18 @@ El valor de `model` decide la ruta:
 
 Un modelo explícito **nunca cambia de proveedor**. Los IDs disponibles dependen de tu cuenta y deben comprobarse con el proveedor; el router no los sustituye silenciosamente.
 
+### `ROUTER_POLICY=balanced`
+
+`auto-cache` reutiliza el proveedor que ya respondió a esa sesión. `balanced`
+añade reparto por peso para **sesiones nuevas**, sin romper el KV cache:
+
+- Cada sesión queda fijada a un proveedor desde su primer turno y **nunca migra**.
+- La ruta se identifica con la cabecera `X-Session-ID`. Sin esa cabecera la
+  petición se trata como una sesión nueva (por eso el reparto avanza).
+- Los pesos salen de `ROUTER_WEIGHTS=nvidia=4,deepseek=4,google=2`; sin la
+  variable el reparto es uniforme entre los proveedores configurados.
+- Un proveedor sin API key no entra nunca en el ciclo.
+
 ### Petición de ejemplo
 
 Este ejemplo no usa streaming y envía un identificador de sesión estable:

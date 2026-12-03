@@ -1,8 +1,8 @@
 """Explicit provider registration: this is the extension point for new adapters."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
-from ..affinity import RouteAffinity
+from ..affinity import RouteAffinity, WeightedCycle
 from ..reasoning import ReasoningCache
 from ..types import AppSettings, ProviderConfig
 from .base import ProviderAdapter, ProviderConfigurationError, UnknownProviderError
@@ -19,17 +19,47 @@ def select_model(
     affinity: RouteAffinity | None = None,
     session_id: str = "",
     fingerprint: str = "",
+    available: Sequence[str] | None = None,
+    cycle: WeightedCycle | None = None,
 ) -> tuple[str, str]:
-    """Resolve an explicit route or the economical route chosen by ``auto``."""
+    """Resolve an explicit route or the economical route chosen by ``auto``.
+
+    ``available`` is the ordered list of providers the circuit breaker is
+    willing to use right now. It is computed once per request by the caller so
+    that a half-open probe slot is claimed at most once. When it is ``None`` the
+    historical behaviour (every configured provider) is preserved.
+
+    ``cycle`` is the weighted rotation used by the ``balanced`` policy. It is
+    only consulted for sessions with no remembered route, which is what spreads
+    cost across providers without breaking the cacheable prefix of a live
+    conversation.
+    """
     if model != "auto":
         return select_direct_model(model, settings)
     if affinity is not None:
         remembered = affinity.get(session_id, fingerprint)
         if remembered is not None:
             provider_name, upstream_model = remembered
-            if getattr(settings, provider_name).is_configured:
+            if getattr(settings, provider_name).is_configured and (
+                available is None or provider_name in available
+            ):
                 return remembered
+    if settings.router_policy == "balanced" and cycle is not None:
+        # A new session gets the next slot of the weighted rotation. The cycle
+        # already excludes keyless providers, and ``allowed`` re-checks the
+        # breaker so a parked provider is skipped instead of failing the call.
+        allowed = [
+            name
+            for name in settings.router_providers
+            if (available is None or name in available)
+            and getattr(settings, name).is_configured
+        ]
+        picked = cycle.next(allowed)
+        if picked is not None:
+            return picked, getattr(settings, picked).model
     for name in settings.router_providers:
+        if available is not None and name not in available:
+            continue
         if getattr(settings, name).is_configured:
             return name, getattr(settings, name).model
     raise ProviderConfigurationError(

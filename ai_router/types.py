@@ -1,6 +1,15 @@
 """Small shared data structures used by the router."""
 
 from dataclasses import dataclass, field
+from typing import Literal
+
+# Result of one upstream call.
+#
+# Why three values and not a bool: the circuit breaker must only punish
+# providers that actually failed. A client hanging up mid-stream is not a
+# provider failure, so it needs its own value; otherwise a few closed browser
+# tabs would trip the breaker and leave the router with no healthy provider.
+Outcome = Literal["success", "failure", "cancelled"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,9 +64,16 @@ class AppSettings:
     # Ordered candidates for ``auto``. Explicit provider/model ignores this.
     router_providers: tuple[str, ...] = ("nvidia", "deepseek", "google")
     router_policy: str = "auto-cache"
+    # Ordered (provider, weight) pairs for the ``balanced`` policy. Empty means
+    # an even rotation over ``router_providers``. See WeightedCycle.
+    router_weights: tuple[tuple[str, int], ...] = ()
     router_max_total_attempts: int = 3
     router_affinity_ttl_seconds: float = 1800.0
     router_affinity_entries: int = 1024
+    # Circuit breaker tuning. Consecutive failures before a provider is parked,
+    # and how long it stays parked before one probe request may try it again.
+    router_breaker_failures: int = 3
+    router_breaker_reset_seconds: float = 60.0
     host: str = "0.0.0.0"
     port: int = 4100
     reasoning_cache_entries: int = 200

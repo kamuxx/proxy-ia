@@ -99,8 +99,11 @@ def load_settings(env: Mapping[str, str] | None = None) -> AppSettings:
             "ROUTER_PROVIDERS must be an ordered list of unique nvidia, deepseek, google"
         )
     router_policy = env.get("ROUTER_POLICY", "auto-cache").strip().lower()
-    if router_policy != "auto-cache":
-        raise ValueError("ROUTER_POLICY currently supports only auto-cache")
+    if router_policy not in {"auto-cache", "balanced"}:
+        raise ValueError("ROUTER_POLICY supports only auto-cache or balanced")
+    # Weights only matter for ``balanced``; parsing is unconditional so a typo
+    # fails at start-up instead of silently rotating evenly.
+    router_weights = _parse_weights(env.get("ROUTER_WEIGHTS", ""), router_providers)
 
     return AppSettings(
         nvidia=nvidia,
@@ -108,15 +111,52 @@ def load_settings(env: Mapping[str, str] | None = None) -> AppSettings:
         google=google,
         router_providers=router_providers,
         router_policy=router_policy,
+        router_weights=router_weights,
         router_max_total_attempts=_integer(env, "ROUTER_MAX_TOTAL_ATTEMPTS", 3, 1, 3),
         router_affinity_ttl_seconds=_positive_float(
             env, "ROUTER_AFFINITY_TTL_SECONDS", 1800.0
         ),
         router_affinity_entries=_integer(env, "ROUTER_AFFINITY_ENTRIES", 1024, 1, 100000),
+        # Breaker defaults are conservative: three strikes and one minute parked.
+        router_breaker_failures=_integer(env, "ROUTER_BREAKER_FAILURES", 3, 1, 20),
+        router_breaker_reset_seconds=_positive_float(
+            env, "ROUTER_BREAKER_RESET_SECONDS", 60.0
+        ),
         host=env.get("PROXY_HOST", "0.0.0.0"),
         port=_integer(env, "PROXY_PORT", 4100, 1, 65535),
         reasoning_cache_entries=_integer(env, "REASONING_CACHE_ENTRIES", 200, 1, 10000),
     )
+
+
+def _parse_weights(raw: str, allowed: tuple[str, ...]) -> tuple[tuple[str, int], ...]:
+    """Parse ``ROUTER_WEIGHTS`` such as ``nvidia=4,deepseek=4,google=2``.
+
+    The order is preserved because it decides who wins a tie in
+    :class:`~ai_router.affinity.WeightedCycle`. An empty value is valid and
+    means "no explicit weights"; anything else must be ``name=positive_int``
+    for a provider that is allowed by ``ROUTER_PROVIDERS``.
+    """
+    if not raw.strip():
+        return ()
+
+    weights: list[tuple[str, int]] = []
+    for chunk in raw.split(","):
+        name, separator, value = chunk.strip().partition("=")
+        if not separator:
+            raise ValueError(f"ROUTER_WEIGHTS entries must look like name=4; got {chunk!r}")
+        name = name.strip().lower()
+        if name not in allowed:
+            raise ValueError(f"ROUTER_WEIGHTS names must be one of {', '.join(allowed)}; got {name!r}")
+        try:
+            weight = int(value.strip())
+        except ValueError as exc:
+            raise ValueError(f"ROUTER_WEIGHTS weight for {name} must be an integer; got {value!r}") from exc
+        if weight < 1:
+            raise ValueError(f"ROUTER_WEIGHTS weight for {name} must be >= 1; got {weight}")
+        if any(name == existing for existing, _ in weights):
+            raise ValueError(f"ROUTER_WEIGHTS repeats provider {name!r}")
+        weights.append((name, weight))
+    return tuple(weights)
 
 
 def _positive_float(env: Mapping[str, str], key: str, default: float) -> float:

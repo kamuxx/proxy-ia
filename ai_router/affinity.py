@@ -10,7 +10,7 @@ import hashlib
 import json
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 
 
 def _canonical(value) -> str:
@@ -106,3 +106,68 @@ class RouteAffinity:
         ]
         for session_id in expired:
             del self._routes[session_id]
+
+
+class WeightedCycle:
+    """Deterministic weighted rotation driven by the ``balanced`` policy.
+
+    It spreads *new conversations* over the providers so no single API key pays
+    for everything, but it never returns the same provider twice in a row: two
+    consecutive sessions on the same key is exactly the spending this avoids.
+
+    The cycle is a fixed list built once (for example weights 4/4/2 produce ten
+    slots). ``next`` only moves a cursor, so the rotation survives a restart of
+    a request and stays O(providers) per call.
+
+    This object distributes sessions, never turns. Once a conversation has a
+    route, :class:`RouteAffinity` keeps it there; moving a live conversation
+    would break the provider-side prompt cache and cost more than it saves.
+    """
+
+    def __init__(self, weights: Mapping[str, int]) -> None:
+        ordered = {name: int(weight) for name, weight in weights.items()}
+        if not ordered or any(weight < 1 for weight in ordered.values()):
+            raise ValueError(
+                "WeightedCycle needs at least one provider with weight >= 1"
+            )
+        self._pattern = self._build(ordered)
+        self._cursor = 0
+
+    @staticmethod
+    def _build(weights: dict[str, int]) -> list[str]:
+        # Greedy: always take the provider with the most weight left that is not
+        # the one just used. Ties keep the configured order, so the pattern is
+        # reproducible for the same settings.
+        positions = {name: index for index, name in enumerate(weights)}
+        remaining = dict(weights)
+        pattern: list[str] = []
+        last = ""
+        for _ in range(sum(remaining.values())):
+            ready = [name for name, left in remaining.items() if left > 0]
+            distinct = [name for name in ready if name != last] or ready
+            chosen = max(distinct, key=lambda name: (remaining[name], -positions[name]))
+            remaining[chosen] -= 1
+            pattern.append(chosen)
+            last = chosen
+        return pattern
+
+    def __len__(self) -> int:
+        return len(self._pattern)
+
+    def next(self, allowed: Sequence[str] | None = None) -> str | None:
+        """Return the next provider in the cycle, skipping ones not ``allowed``.
+
+        ``allowed`` is the set of providers the caller may use right now
+        (configured and not parked by the circuit breaker). ``None`` means every
+        provider in the cycle qualifies. Returns ``None`` when nothing in the
+        cycle is allowed, and the cursor then stays put.
+        """
+        permitted = None if allowed is None else set(allowed)
+        total = len(self._pattern)
+        for offset in range(total):
+            index = (self._cursor + offset) % total
+            name = self._pattern[index]
+            if permitted is None or name in permitted:
+                self._cursor = (index + 1) % total
+                return name
+        return None
