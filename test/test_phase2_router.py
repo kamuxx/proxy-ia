@@ -97,10 +97,11 @@ class ConfigurationAndRegistryTests(unittest.TestCase):
             select_direct_model("google/gemini-custom", settings),
             ("google", "gemini-custom"),
         )
-        self.assertEqual(
-            select_direct_model("moonshotai/kimi-k3.1-pro", settings),
-            ("nvidia", "moonshotai/kimi-k3.1-pro"),
-        )
+        # F9 (enmienda 2026-12-03): un nombre sin prefijo de proveedor ya no se
+        # fuerza a NVIDIA. Deja de ser explicito, asi que app.py lo resuelve
+        # como `auto` y se respeta ROUTER_PROVIDERS. El resolutor lo rechaza.
+        with self.assertRaisesRegex(ValueError, "prefijo"):
+            select_direct_model("moonshotai/kimi-k3.1-pro", settings)
         with self.assertRaisesRegex(ValueError, "modelo"):
             select_direct_model("auto", settings)
         with self.assertRaisesRegex(ValueError, "modelo"):
@@ -268,7 +269,9 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_transient_statuses_retry_same_provider_without_failover(self):
         cases = (
-            ("nvidia", "moonshotai/kimi-k3.1-pro", "nvidia.test", 503),
+            # Prefijo explicito: un nombre sin proveedor ya no se fuerza a NVIDIA,
+            # se resuelve como `auto` (ver test_phase9_provider_order.py).
+            ("nvidia", "nvidia/moonshotai/kimi-k3.1-pro", "nvidia.test", 503),
             ("deepseek", "deepseek/deepseek-flash", "deepseek.test", 429),
             ("google", "google/gemini-test-model", "google.test", 503),
         )

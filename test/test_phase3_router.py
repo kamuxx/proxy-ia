@@ -6,6 +6,7 @@ Run from the project root:
 All upstream traffic uses httpx.MockTransport. No real key or network is used.
 """
 
+import gzip
 import json
 import unittest
 from contextlib import asynccontextmanager
@@ -207,6 +208,9 @@ class ApplicationAffinityTests(unittest.IsolatedAsyncioTestCase):
                             {"role": "user", "content": content},
                         ],
                     },
+                    # Since phase 9 the header is the only session identity; the
+                    # configured order alone decides for stateless requests.
+                    headers={"X-Session-ID": "route-1"},
                 )
                 self.assertEqual(response.status_code, 200)
             explicit = await client.post(
@@ -269,7 +273,9 @@ class FailoverTests(unittest.IsolatedAsyncioTestCase):
             )
             explicit = await client.post(
                 "/v1/chat/completions",
-                json={"model": "moonshotai/kimi-k3.1-pro", "messages": []},
+                # Prefijo explicito obligatorio: sin prefijo el nombre se trata
+                # como `auto` y si haria failover (contrato de la Fase 9).
+                json={"model": "nvidia/moonshotai/kimi-k3.1-pro", "messages": []},
             )
 
         self.assertEqual(automatic.status_code, 503)
@@ -313,6 +319,37 @@ class FailoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("deepseek-stream", response.text)
         self.assertEqual(calls, ["nvidia.test", "deepseek.test"])
+
+    async def test_streaming_body_is_decoded_not_forwarded_as_gzip(self):
+        # A real upstream may gzip the SSE stream. The router emits its own
+        # headers (without Content-Encoding), so it must hand the client decoded
+        # bytes; forwarding ``aiter_raw`` output gave the client binary gzip and
+        # the OpenAI client reported "Response contained no choices".
+        sse = b'data: {"id":"gzip-stream"}\n\ndata: [DONE]\n\n'
+
+        class GzipStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield gzip.compress(sse)
+
+        def handler(request):
+            return httpx.Response(
+                200,
+                headers={
+                    "Content-Type": "text/event-stream",
+                    "Content-Encoding": "gzip",
+                },
+                stream=GzipStream(),
+            )
+
+        async with self.client_for(handler) as (client, _app):
+            response = await client.post(
+                "/v1/chat/completions",
+                json={"model": "auto", "messages": [], "stream": True},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("gzip-stream", response.text)
+        self.assertNotIn("Content-Encoding", response.headers)
 
     async def test_stream_interruption_never_retries_another_provider(self):
         calls = []

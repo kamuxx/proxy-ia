@@ -58,9 +58,12 @@ El valor de `model` decide la ruta:
 | `deepseek/deepseek-flash` | Fuerza DeepSeek con su modelo upstream. |
 | `google/gemini-3.8-flash` | Fuerza Google con Gemini 3.8 Flash. |
 | `google/gemini-4-hydrogen` | Fuerza Google con Gemini 4 Hydrogen. |
-| `moonshotai/kimi-k3.1-pro` | Formato heredado: sin prefijo conocido, se envía a NVIDIA. |
+| `moonshotai/kimi-k3.1-pro` | **Sin prefijo de proveedor se trata como `auto`**: se elige proveedor y modelo según `ROUTER_PROVIDERS` y el nombre pedido se sustituye. |
+| `` (vacío u omitido) | Igual que `auto`. |
 
-Un modelo explícito **nunca cambia de proveedor**. Los IDs disponibles dependen de tu cuenta y deben comprobarse con el proveedor; el router no los sustituye silenciosamente.
+Un modelo con prefijo de proveedor (`nvidia/`, `deepseek/`, `google/`) es una **elección explícita** y **nunca cambia de proveedor**. Los IDs disponibles dependen de tu cuenta y deben comprobarse con el proveedor; el router no los sustituye silenciosamente.
+
+> Si tu cliente no puede enviar prefijos —por ejemplo una entrada de `chatLanguageModels.json` en VS Code— usa `"id": "auto"` para que el router reparta, o registra una entrada por proveedor con el prefijo incluido en el `id`.
 
 ### `ROUTER_POLICY=balanced`
 
@@ -107,7 +110,7 @@ Son tres conceptos distintos:
 2. **Afinidad del router**: memoria volátil LRU/TTL que recuerda qué proveedor y modelo funcionaron. No contiene la conversación.
 3. **KV/prompt cache**: pertenece al proveedor y al modelo. No se puede transferir a otro proveedor.
 
-`X-Session-ID` tiene prioridad como clave de afinidad. Si no llega, el router calcula una huella SHA-256 del contexto estable, ordena las herramientas para hacerla determinista y excluye el último mensaje del usuario. No escribe el contenido del historial en los logs.
+La afinidad se identifica **solo** por la cabecera `X-Session-ID`. Sin esa cabecera no hay afinidad: cada request vuelve a empezar por el primer proveedor configurado en `ROUTER_PROVIDERS`. La huella SHA-256 del prefijo estable ya no se usa como clave, porque en el primer turno el prefijo está vacío y todas las conversaciones nuevas colisionaban entre sí, y en los turnos siguientes cambia en cada mensaje, así que nunca acertaba dos veces. El contenido del historial no se escribe en los logs.
 
 Si la afinidad caduca, se reinicia el proceso o cambia el contexto estable, el router puede elegir otra ruta. **El historial no se pierde**, pero el nuevo proveedor empieza con caché en frío. Mantener el proveedor evita alternar ese costo en cada turno.
 

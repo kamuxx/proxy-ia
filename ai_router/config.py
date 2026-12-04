@@ -59,6 +59,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> AppSettings:
         model=env.get("NVIDIA_MODEL", "moonshotai/kimi-k3.1-pro"),
         min_request_interval=_float(env, "NVIDIA_MIN_REQUEST_INTERVAL", 2.6),
         max_retries=_integer(env, "NVIDIA_MAX_RETRIES", 3, 1, 3),
+        connect_timeout=_positive_float(env, "NVIDIA_CONNECT_TIMEOUT", 20.0),
+        read_timeout=_positive_float(env, "NVIDIA_READ_TIMEOUT", 300.0),
+        first_byte_timeout=_positive_float(env, "NVIDIA_FIRST_BYTE_TIMEOUT", 60.0),
+        stream_gap_timeout=_positive_float(env, "NVIDIA_STREAM_GAP_TIMEOUT", 60.0),
     )
     # DeepSeek and Google both document 429 and 503 as transient responses.
     # Empty keys are valid at startup: they only disable explicit selection.
@@ -72,6 +76,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> AppSettings:
         retry_statuses=frozenset({429, 503}),
         min_request_interval=_float(env, "DEEPSEEK_MIN_REQUEST_INTERVAL", 0.0),
         max_retries=_integer(env, "DEEPSEEK_MAX_RETRIES", 3, 1, 3),
+        connect_timeout=_positive_float(env, "DEEPSEEK_CONNECT_TIMEOUT", 20.0),
+        read_timeout=_positive_float(env, "DEEPSEEK_READ_TIMEOUT", 300.0),
+        first_byte_timeout=_positive_float(env, "DEEPSEEK_FIRST_BYTE_TIMEOUT", 60.0),
+        stream_gap_timeout=_positive_float(env, "DEEPSEEK_STREAM_GAP_TIMEOUT", 60.0),
     )
     google = ProviderConfig(
         name="google",
@@ -84,6 +92,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> AppSettings:
         retry_statuses=frozenset({429, 503}),
         min_request_interval=_float(env, "GOOGLE_MIN_REQUEST_INTERVAL", 0.0),
         max_retries=_integer(env, "GOOGLE_MAX_RETRIES", 3, 1, 3),
+        connect_timeout=_positive_float(env, "GOOGLE_CONNECT_TIMEOUT", 20.0),
+        read_timeout=_positive_float(env, "GOOGLE_READ_TIMEOUT", 300.0),
+        first_byte_timeout=_positive_float(env, "GOOGLE_FIRST_BYTE_TIMEOUT", 60.0),
+        stream_gap_timeout=_positive_float(env, "GOOGLE_STREAM_GAP_TIMEOUT", 60.0),
     )
     router_providers = tuple(
         name.strip().lower()
@@ -121,6 +133,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> AppSettings:
         router_breaker_failures=_integer(env, "ROUTER_BREAKER_FAILURES", 3, 1, 20),
         router_breaker_reset_seconds=_positive_float(
             env, "ROUTER_BREAKER_RESET_SECONDS", 60.0
+        ),
+        # Hard wall-clock ceiling for a whole request, across all attempts.
+        router_request_deadline_seconds=_positive_float(
+            env, "ROUTER_REQUEST_DEADLINE_SECONDS", 900.0
         ),
         host=env.get("PROXY_HOST", "0.0.0.0"),
         port=_integer(env, "PROXY_PORT", 4100, 1, 65535),

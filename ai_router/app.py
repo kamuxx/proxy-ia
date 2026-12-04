@@ -1,7 +1,10 @@
 """FastAPI composition root and public OpenAI-compatible endpoints."""
 
+import asyncio
 import json
 import logging
+import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 
 import httpx
@@ -14,11 +17,57 @@ from .config import load_settings
 from .http import RateLimiter, error_response, send_upstream
 from .metrics import MetricsStore
 from .providers.base import ProviderConfigurationError, UnknownProviderError
-from .providers.registry import build_provider_registry, select_model
+from .providers.registry import (
+    DIRECT_PROVIDERS,
+    build_provider_registry,
+    select_model,
+)
 from .reasoning import ReasoningCache
 from .types import AppSettings, Outcome
 
 logger = logging.getLogger("local-ai-assistant")
+
+
+class _ShutdownCancellationFilter(logging.Filter):
+    """Hide uvicorn's traceback for tasks cancelled by Ctrl+C.
+
+    A forced shutdown cancels every in-flight request and the lifespan loop.
+    uvicorn reports that as ``Exception in ASGI application`` with the whole
+    ``CancelledError`` stack, which reads like a crash even though it is the
+    expected shutdown path. Only that cancellation is hidden: any other
+    exception keeps its traceback.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        exc = record.exc_info[1] if record.exc_info else None
+        return not isinstance(exc, asyncio.CancelledError)
+
+
+def install_shutdown_cancellation_filter() -> None:
+    """Silence shutdown noise on uvicorn's loggers. Idempotent by design."""
+    for name in ("uvicorn.error", "uvicorn.access"):
+        target = logging.getLogger(name)
+        if not any(isinstance(item, _ShutdownCancellationFilter) for item in target.filters):
+            target.addFilter(_ShutdownCancellationFilter())
+
+
+def _annotate_router_response(
+    response,
+    provider: str,
+    model: str,
+    attempts: int,
+    failover: bool,
+):
+    """Attach traceability headers to the response the client finally receives.
+
+    Both ``JSONResponse`` and ``StreamingResponse`` expose a mutable
+    ``headers`` mapping, so the same helper covers JSON and SSE.
+    """
+    response.headers["x-router-provider"] = provider
+    response.headers["x-router-model"] = model
+    response.headers["x-router-attempts"] = str(attempts)
+    response.headers["x-router-failover"] = "true" if failover else "false"
+    return response
 
 
 def build_route_cycle(settings: AppSettings, enabled: tuple[str, ...]) -> WeightedCycle | None:
@@ -41,9 +90,15 @@ def create_app(
     settings: AppSettings | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     reasoning_cache: ReasoningCache | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     """Compose dependencies here so tests can replace network with a fake transport."""
     settings = settings or load_settings()
+    # Installed here so both the uvicorn runner and the tests inherit it.
+    install_shutdown_cancellation_filter()
+    # Injectable so the wall-clock deadline can be asserted without sleeping,
+    # exactly like CircuitBreaker and RouteAffinity already do.
+    monotonic = clock or time.monotonic
     cache = (
         reasoning_cache
         if reasoning_cache is not None
@@ -84,7 +139,7 @@ def create_app(
 
     application = FastAPI(
         title="Local AI Assistant Router",
-        version="0.6.0-phase6",
+        version="0.7.0-phase7",
         lifespan=lifespan,
     )
     application.state.settings = settings
@@ -119,23 +174,29 @@ def create_app(
 
         requested_model = str(payload.get("model", ""))
         session_id = request.headers.get("X-Session-ID", "").strip()
+        # A bare model name ("org/modelo") carries no provider prefix, so it is
+        # not an explicit route: any client sending one would silently pin the
+        # router to NVIDIA and make ROUTER_PROVIDERS decorative. Such names are
+        # routed like `auto` and replaced by the configured model. An explicit
+        # `proveedor/modelo` still forces its provider and never fails over.
+        prefix, separator, _ = requested_model.partition("/")
+        explicit_route = bool(separator) and prefix in DIRECT_PROVIDERS
+        auto_mode = not explicit_route
+        route_model = requested_model if explicit_route else "auto"
         try:
             fingerprint = conversation_fingerprint(payload)
-            # Without a session header, the stable history hash is a best-effort key.
-            # The fingerprint check still protects against accidental ID collisions.
-            # Under ``balanced`` the hash cannot act as a key: the stable prefix of
-            # a first turn is empty, so every new conversation would collide on the
-            # same entry and the rotation would never advance. There, only the
-            # explicit header identifies a session; no header means a new session.
-            if settings.router_policy == "balanced":
-                affinity_key = session_id
-            else:
-                affinity_key = session_id or f"fingerprint:{fingerprint}"
+            # Only the explicit header identifies a session. The stable-prefix
+            # hash cannot stand in for it: on a first turn the prefix is empty,
+            # so every new conversation hashes the same and inherits the route
+            # of an unrelated chat; and it changes on every later turn, so it
+            # would never hit twice. Without the header the configured order
+            # decides; with it the route sticks for as long as it answers.
+            affinity_key = session_id
             # Resolved once per request: allows() may consume the single
             # half-open probe slot, so calling it again inside the retry loop
             # would silently starve the provider of its trial request.
             available: list[str] | None = None
-            if requested_model == "auto":
+            if auto_mode:
                 configured = [
                     name
                     for name in settings.router_providers
@@ -154,7 +215,7 @@ def create_app(
                     # turn into an outage of the router itself.
                     available = configured
             provider_name, upstream_model = select_model(
-                requested_model,
+                route_model,
                 settings,
                 affinity=request.app.state.route_affinity,
                 session_id=affinity_key,
@@ -167,24 +228,42 @@ def create_app(
         except ValueError as exc:
             return error_response(400, str(exc), "invalid_request_error")
 
+        # The per-attempt log inside send_upstream shows the routed model, which
+        # is not enough to answer "why this provider". Log the decision once.
+        logger.info(
+            "[ROUTER] pedido=%s -> proveedor=%s modelo=%s%s",
+            requested_model or "(vacio)",
+            provider_name,
+            upstream_model,
+            "" if explicit_route else " (sin prefijo, resuelto como auto)",
+        )
+
         candidates = [(provider_name, upstream_model)]
-        if requested_model == "auto":
-            candidates.extend(
-                (name, getattr(settings, name).model)
-                for name in available or ()
-                if name != provider_name
-            )
+        if auto_mode:
+            ordered = [provider_name] + [
+                name for name in (available or ()) if name != provider_name
+            ]
+            # ``available`` is already filtered by is_configured and the breaker
+            # in this same request, so no candidate can be keyless.
+            candidates = [(name, getattr(settings, name).model) for name in ordered]
         client = getattr(request.app.state, "http_client", None)
         limiter = getattr(request.app.state, "rate_limiter", None)
         used_attempts = 0
+        attempts_made = 0
         response = None
+        deadline = monotonic() + settings.router_request_deadline_seconds
         for candidate_name, candidate_model in candidates:
-            if requested_model == "auto" and not getattr(
-                settings, candidate_name
-            ).is_configured:
-                continue
+            if monotonic() >= deadline:
+                # The request as a whole has run out of its wall-clock budget;
+                # starting another provider would only make the client wait more.
+                logger.warning(
+                    "[ROUTER] deadline de %.0fs agotado; no se intenta %s",
+                    settings.router_request_deadline_seconds,
+                    candidate_name.upper(),
+                )
+                break
             remaining = settings.router_max_total_attempts - used_attempts
-            if requested_model == "auto" and remaining < 1:
+            if auto_mode and remaining < 1:
                 break
             try:
                 adapter = registry.get(candidate_name)
@@ -195,7 +274,7 @@ def create_app(
                 return error_response(500, str(exc), "configuration_error")
 
             # Reaching another candidate means one real provider failover.
-            if requested_model == "auto" and used_attempts > 0:
+            if auto_mode and used_attempts > 0:
                 metrics.failover()
             is_stream = bool(payload.get("stream"))
             metrics.start(candidate_name, is_stream)
@@ -213,35 +292,59 @@ def create_app(
                 # routes, so a directly-called failing provider is still parked.
                 breaker.record(name, outcome)
 
+            # Reserve one attempt per candidate still waiting. With a budget of
+            # 3 and 3 providers each one gets exactly one chance instead of the
+            # first candidate spending the whole budget and starving failover.
+            per_candidate: int | None = None
+            if auto_mode:
+                restantes = len(candidates) - attempts_made
+                per_candidate = max(1, remaining - (restantes - 1))
+
+            attempts_made += 1
             response = await send_upstream(
                 adapter,
                 prepared_payload,
                 client=client,
                 rate_limiter=limiter,
-                attempt_budget=remaining if requested_model == "auto" else None,
+                attempt_budget=per_candidate,
                 # send_upstream reports one final outcome, not each internal retry.
                 on_complete=_record_outcome,
                 on_usage=lambda usage, name=candidate_name: metrics.add_usage(
                     name, usage
                 ),
             )
-            if requested_model != "auto":
-                return response
-            used_attempts += min(adapter.config.max_retries, remaining)
+            if not auto_mode:
+                return _annotate_router_response(
+                    response, candidate_name, candidate_model, attempts_made, False
+                )
+            used_attempts += min(adapter.config.max_retries, per_candidate or 1)
             # A StreamingResponse is returned immediately: once it exists, no
             # later provider may replace it or append bytes after an interruption.
-            if response.status_code not in {429, 503}:
+            # 504 joins the transient set: a silent provider is unavailable and
+            # ``auto`` must rotate instead of ending the request.
+            if response.status_code not in {429, 503, 504}:
                 if response.status_code == 200:
                     request.app.state.route_affinity.remember(
                         affinity_key, fingerprint, candidate_name, candidate_model
                     )
-                return response
+                return _annotate_router_response(
+                    response,
+                    candidate_name,
+                    candidate_model,
+                    attempts_made,
+                    attempts_made > 1,
+                )
             logger.warning(
                 "[ROUTER] %s agotó sus intentos; se probará otro proveedor si queda presupuesto",
                 candidate_name.upper(),
             )
-        return response or error_response(
-            503, "No configured provider is available", "configuration_error"
+        if response is None:
+            return error_response(
+                503, "No configured provider is available", "configuration_error"
+            )
+        last_name, last_model = candidates[attempts_made - 1]
+        return _annotate_router_response(
+            response, last_name, last_model, attempts_made, attempts_made > 1
         )
 
     @application.get("/health")

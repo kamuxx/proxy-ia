@@ -24,7 +24,11 @@ class ProviderConfig:
     url: str = ""
     model: str = ""
     connect_timeout: float = 20.0
-    read_timeout: float = 600.0
+    read_timeout: float = 300.0
+    # Streaming has two different waits: time-to-first-byte before the client
+    # sees a 200, and silence allowed between chunks afterwards.
+    first_byte_timeout: float = 60.0
+    stream_gap_timeout: float = 60.0
     max_retries: int = 3
     min_request_interval: float = 2.6
     window_limit: int = 24
@@ -74,6 +78,9 @@ class AppSettings:
     # and how long it stays parked before one probe request may try it again.
     router_breaker_failures: int = 3
     router_breaker_reset_seconds: float = 60.0
+    # Hard wall-clock ceiling for the whole request, across every attempt and
+    # every provider. It bounds the worst case when all upstreams hang.
+    router_request_deadline_seconds: float = 900.0
     host: str = "0.0.0.0"
     port: int = 4100
     reasoning_cache_entries: int = 200

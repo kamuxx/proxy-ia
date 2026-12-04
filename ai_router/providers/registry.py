@@ -68,9 +68,12 @@ def select_model(
 
 
 def select_direct_model(model: str, settings: AppSettings) -> tuple[str, str]:
-    """Resolve explicit prefixes while preserving legacy NVIDIA model names.
+    """Resolve a model name that carries an explicit provider prefix.
 
-    ``auto`` is resolved separately by ``select_model``.
+    ``auto`` is resolved separately by ``select_model``. A bare name such as
+    ``org/modelo`` is **not** accepted here: it does not name a provider, so
+    forcing it to NVIDIA would override ``ROUTER_PROVIDERS`` without the client
+    having asked for it. The caller routes those names like ``auto``.
     """
     if model == "auto":
         raise ValueError("El modelo auto debe resolverse con select_model.")
@@ -79,7 +82,10 @@ def select_direct_model(model: str, settings: AppSettings) -> tuple[str, str]:
         if not remainder:
             raise ValueError("Después del proveedor debe indicarse un modelo.")
         return prefix, remainder
-    return "nvidia", model or settings.nvidia.model
+    raise ValueError(
+        "El modelo debe llevar el prefijo de un proveedor "
+        "(nvidia/, deepseek/ o google/), o ser 'auto'."
+    )
 
 
 ProviderFactory = Callable[[ProviderConfig, ReasoningCache], ProviderAdapter]

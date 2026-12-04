@@ -129,15 +129,14 @@ async def send_upstream(
         if attempt_budget < 1:
             raise ValueError("attempt_budget must be at least 1")
         attempts = min(attempts, attempt_budget)
+    request_timeout = httpx.Timeout(
+        config.read_timeout,
+        connect=config.connect_timeout,
+        write=config.connect_timeout,
+        pool=config.connect_timeout,
+    )
     if owns_client:
-        client = httpx.AsyncClient(
-            timeout=httpx.Timeout(
-                config.read_timeout,
-                connect=config.connect_timeout,
-                write=config.connect_timeout,
-                pool=config.connect_timeout,
-            )
-        )
+        client = httpx.AsyncClient(timeout=request_timeout)
     assert client is not None
     streaming = bool(payload.get("stream"))
 
@@ -169,6 +168,10 @@ async def send_upstream(
                     config.url,
                     json=request_payload,
                     headers=adapter.build_headers(streaming),
+                    # Per-request so a shared client cannot leak one provider's
+                    # timeouts into another. httpx measures ``read`` as the gap
+                    # between reads, not wall-clock time.
+                    timeout=request_timeout,
                 )
                 response = await client.send(request, stream=streaming)
                 if response.status_code in config.retry_statuses:
@@ -229,16 +232,67 @@ async def send_upstream(
                     if on_complete is not None:
                         on_complete("success")
                     return JSONResponse(content=completion)
+                # Read the first byte before the client sees a 200. Once the
+                # StreamingResponse exists the headers are already committed and
+                # the router can no longer fail over to another provider.
+                first_chunk: bytes
+                iterator: AsyncIterator[bytes] | None = None
+                if response.is_stream_consumed:
+                    first_chunk = response.content
+                else:
+                    # ``aiter_raw`` yields the bytes exactly as they arrived on
+                    # the wire, still gzip/deflate-encoded when the upstream
+                    # negotiated compression. This router re-emits its own
+                    # headers (no ``Content-Encoding``), so forwarding raw bytes
+                    # hid the encoding from the client: it received binary gzip
+                    # labelled as text/event-stream and could not parse a single
+                    # choice. Decode here; the client must see plain SSE.
+                    iterator = response.aiter_bytes()
+                    try:
+                        async with asyncio.timeout(config.first_byte_timeout):
+                            first_chunk = await iterator.__anext__()
+                    except TimeoutError:
+                        await response.aclose()
+                        return failure(
+                            504,
+                            f"{config.name.upper()} timeout waiting for first byte",
+                            "upstream_timeout",
+                        )
+                    except StopAsyncIteration:
+                        await response.aclose()
+                        return failure(
+                            502,
+                            f"{config.name.upper()} returned an empty stream",
+                            "upstream_error",
+                        )
                 return _make_streaming_response(
-                    response, adapter, on_complete=on_complete, on_usage=on_usage
+                    response,
+                    adapter,
+                    first_chunk=first_chunk,
+                    iterator=iterator,
+                    on_complete=on_complete,
+                    on_usage=on_usage,
                 )
-            except (httpx.TimeoutException, httpx.ConnectError) as exc:
+            except asyncio.CancelledError:
+                # Ctrl+C / server shutdown cancels this task mid-flight. Record
+                # the outcome so the breaker does not count a client-side
+                # cancellation as a provider failure, then let the cancellation
+                # continue: swallowing it would keep the server from stopping.
+                if on_complete is not None:
+                    on_complete("cancelled")
+                raise
+            except httpx.TimeoutException as exc:
+                # A timeout is not retried: waiting again on a silent provider
+                # burns the failover budget without any chance of a different
+                # answer. The router rotates instead (auto) or reports 504.
+                return failure(504, f"{config.name.upper()} timeout: {exc}", "upstream_timeout")
+            except httpx.ConnectError as exc:
+                # Connection errors are cheap and often transient, so they keep
+                # the retry the provider had before this phase.
                 if attempt < attempts - 1:
                     delay = retry_delay(attempt)
                     await asyncio.sleep(delay)
                     continue
-                if isinstance(exc, httpx.TimeoutException):
-                    return failure(504, f"{config.name.upper()} timeout: {exc}", "upstream_timeout")
                 return failure(
                     502, f"{config.name.upper()} connection error: {exc}", "upstream_connection_error"
                 )
@@ -250,9 +304,30 @@ async def send_upstream(
             await client.aclose()
 
 
+async def _iter_chunks_with_gap_timeout(
+    iterator: AsyncIterator[bytes], gap_seconds: float
+) -> AsyncIterator[bytes]:
+    """Yield chunks, failing with ``TimeoutError`` when the upstream goes silent.
+
+    ``asyncio.timeout`` is deliberate: it raises ``TimeoutError``, which the
+    stream handler records as a provider ``failure``. ``asyncio.wait_for`` would
+    cancel with ``CancelledError`` instead, which is classified as ``cancelled``
+    (the client left) and would never open the circuit breaker.
+    """
+    while True:
+        try:
+            async with asyncio.timeout(gap_seconds):
+                chunk = await iterator.__anext__()
+        except StopAsyncIteration:
+            return
+        yield chunk
+
+
 def _make_streaming_response(
     response: httpx.Response,
     adapter: ProviderAdapter,
+    first_chunk: bytes,
+    iterator: AsyncIterator[bytes] | None = None,
     on_complete: Callable[[Outcome], None] | None = None,
     on_usage: Callable[[UsageMetrics], None] | None = None,
 ) -> StreamingResponse:
@@ -269,14 +344,13 @@ def _make_streaming_response(
         # generator is a failure unless proven otherwise below.
         outcome: Outcome = "failure"
         try:
-            # Buffered responses (common in test transports) already contain
-            # their bytes; live upstream responses are consumed incrementally.
-            if response.is_stream_consumed:
-                chunk = response.content
-                capture.feed(chunk)
-                yield chunk
-            else:
-                async for chunk in response.aiter_raw():
+            # The first chunk was already read before the response was built.
+            capture.feed(first_chunk)
+            yield first_chunk
+            if iterator is not None:
+                async for chunk in _iter_chunks_with_gap_timeout(
+                    iterator, adapter.config.stream_gap_timeout
+                ):
                     capture.feed(chunk)
                     yield chunk
             outcome = "success"
